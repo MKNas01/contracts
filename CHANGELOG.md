@@ -58,10 +58,22 @@ Versions follow [Semantic Versioning](https://semver.org/) (`MAJOR.MINOR.PATCH`)
 - `set_admin` is now **deprecated** in favour of the two-step flow.  It
   remains callable for backwards compatibility but also clears any outstanding
   pending-admin proposal.
+- `DataKey::PendingAdmin` now stores
+  `PendingAdminProposal { pending_admin: Address, deadline: u32 }` instead of a
+  bare `Address`. The deadline is inclusive (acceptance is valid through that
+  ledger), and outstanding proposals encoded by the old layout must be
+  resolved before upgrading. See the [PendingAdmin migration note in the
+  contract reference](docs/CONTRACTS.md#pendingadmin-storage-layout-change-migration-note).
 
 ### subscription
 
-_No interface changes in this release._
+#### Added
+- `sub_status(plan_id, subscriber)` — permissionless read-only query returning
+  `SubStatus` (`Missing`, `Active(remaining)`, or `Expired`).
+- `check_subscriptions(queries)` — permissionless batch read returning an
+  index-aligned `Vec<SubStatus>` for up to 50 pairs. Empty batches return
+  `SubNotFound`; batches larger than 50 return `BatchTooLarge`.
+- `SubStatus` contract type and `Error::BatchTooLarge` (code 14).
 
 ---
 
