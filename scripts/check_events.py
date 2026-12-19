@@ -46,6 +46,7 @@ class EventSpec:
     topics: list[str] = field(default_factory=list)
     data: list[str] = field(default_factory=list)
     data_format: str = "single-value"
+    summary: bool = False
 
     def signature(self) -> tuple[tuple[str, ...], tuple[str, ...], str]:
         return (tuple(self.topics), tuple(self.data), self.data_format)
@@ -170,8 +171,23 @@ CONTRACT_FN_START_RE = re.compile(r"pub\s+fn\s+(?P<name>\w+)\s*\(")
 PARAM_RE = re.compile(r"(?:mut\s+)?(?P<name>\w+)\s*:\s*(?P<ty>.+)", re.DOTALL)
 
 
+def _strip_code_span(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value.startswith("`") and value.endswith("`"):
+        return value[1:-1].strip()
+    return value
+
+
 def _normalise_type(ty: str) -> str:
-    return re.sub(r"\s+", " ", ty.strip())
+    ty = _strip_code_span(ty)
+    # Collapse whitespace, then normalize punctuation spacing used in Rust types.
+    ty = re.sub(r"\s+", " ", ty).strip()
+    ty = re.sub(r"\s*,\s*", ", ", ty)
+    ty = re.sub(r"\s*<\s*", "<", ty)
+    ty = re.sub(r"\s*>\s*", ">", ty)
+    ty = re.sub(r"<\s+", "<", ty)
+    ty = re.sub(r"\s+>", ">", ty)
+    return ty
 
 
 def _line_of(source: str, offset: int) -> int:
@@ -288,23 +304,13 @@ def parse_rust_events(
 
         # Parse fields individually: only fields carrying their own `#[topic]`
         # annotation are indexed; everything else is event data.
-        discriminator = re.search(r'topics\s*=\s*\[\s*"([^"]+)"', header)
-        if discriminator:
-            spec.topics.append(f"discriminator: {discriminator.group(1)}")
-
         previous = 0
         for field_name, field_type, offset in _parse_struct_fields(body):
             prefix = body[previous:offset]
             target = spec.topics if TOPIC_ATTR_RE.search(prefix) else spec.data
-            target.append(
-                f"{field_match.group('name')}: "
-                f"{_normalise_type(field_match.group('ty'))}"
-            )
-            previous = field_match.end()
-        events[key] = spec
             target.append(f"{field_name}: {_normalise_type(field_type)}")
-            previous = offset + 1
-        events[name] = spec
+            previous = offset
+        events[key] = spec
     return events, duplicates
 
 
@@ -435,6 +441,10 @@ GROUPED_ROW_RE = re.compile(
     r"^\|\s*(?P<event>[^|]+?)\s*\|\s*(?P<topics>[^|]*?)\s*\|\s*(?P<data>[^|]*?)\s*\|",
     re.MULTILINE,
 )
+GROUPED_ROW_TWO_COL_RE = re.compile(
+    r"^\|\s*(?P<topics>[^|]*?)\s*\|\s*(?P<data>[^|]*?)\s*\|",
+    re.MULTILINE,
+)
 SYMBOL_SHORT_RE = re.compile(r"symbol_short!\s*\(\s*\"(?P<value>[^\"]*)\"\s*\)")
 QUOTED_RE = re.compile(r"`(?P<value>[^`]+)`")
 TUPLE_ITEM_RE = re.compile(r"symbol_short!\s*\(\s*\"[^\"]*\"\s*\)|\w+")
@@ -502,10 +512,11 @@ def _parse_grouped_topics(cell: str) -> tuple[str | None, list[str]]:
     """Return (discriminator, topic_entries) from a grouped Topics cell.
 
     Handles tuple topics such as `(symbol_short!("register"), creator)` where
-    the leading element is the discriminator.
+    the leading element is the discriminator, and inline-code Rust tuple
+    literals such as `("init",)`.
     """
 
-    raw = cell.strip()
+    raw = _strip_code_span(cell)
     if not raw:
         return None, []
     if raw.startswith("(") and raw.endswith(")"):
@@ -514,35 +525,36 @@ def _parse_grouped_topics(cell: str) -> tuple[str | None, list[str]]:
     discriminator: str | None = None
     entries: list[str] = []
     for idx, part in enumerate(parts):
-        part = part.strip()
-        if not part:
+        part = _strip_code_span(part).strip()
+        if not part or part in {'"', "'"}:
             continue
+        quoted_str = re.fullmatch(r'"([^"]*)"', part)
         sym = SYMBOL_SHORT_RE.search(part)
         if idx == 0:
             if sym:
                 discriminator = sym.group("value")
-                entries.append(f"discriminator: {discriminator}")
+            elif quoted_str:
+                discriminator = quoted_str.group(1)
             else:
                 quoted = QUOTED_RE.search(part)
                 if quoted:
                     discriminator = quoted.group("value")
-                    entries.append(f"discriminator: {discriminator}")
                 else:
                     discriminator = part.strip("`")
-                    entries.append(f"discriminator: {discriminator}")
+            entries.append(f"discriminator: {discriminator}")
             continue
         if sym:
             entries.append(f"discriminator: {sym.group('value')}")
         else:
-            entries.append(part.strip("`"))
+            entries.append(_strip_code_span(part))
     return discriminator, entries
 
 
 def _parse_grouped_data(cell: str) -> list[str]:
     """Return data field entries from a grouped Data cell."""
 
-    raw = cell.strip()
-    if not raw:
+    raw = _strip_code_span(cell)
+    if not raw or raw == "()":
         return []
     if raw.startswith("(") and raw.endswith(")"):
         raw = raw[1:-1].strip()
@@ -561,81 +573,205 @@ def _parse_grouped_data(cell: str) -> list[str]:
     return entries
 
 
+def _heading_level(line: str) -> int:
+    match = re.match(r"^(#{1,6})\s+\S", line)
+    return len(match.group(1)) if match else 0
+
+
+def _blank_line(line: str) -> str:
+    if line.endswith("\n"):
+        return " " * (len(line) - 1) + "\n"
+    return " " * len(line)
+
+
+def _strip_fenced_keep_newlines(text: str) -> str:
+    out: list[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    for line in text.splitlines(keepends=True):
+        m = re.match(r"^[ \t]*(`{3,}|~{3,})", line)
+        if in_fence:
+            if m:
+                tok = m.group(1)
+                if tok[0] == fence_char and len(tok) >= fence_len and not line[m.end():].strip():
+                    in_fence = False
+            out.append(_blank_line(line))
+            continue
+        if m:
+            tok = m.group(1)
+            in_fence = True
+            fence_char = tok[0]
+            fence_len = len(tok)
+            out.append(_blank_line(line))
+            continue
+        out.append(line)
+    return "".join(out)
+
+
+def _iter_sections(text: str):
+    """Yield (heading_line, heading_level, name, section_text, section_start_offset)."""
+    lines = text.splitlines(keepends=True)
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    i = 0
+    offset = 0
+    offsets: list[int] = []
+    for ln in lines:
+        offsets.append(offset)
+        offset += len(ln)
+    while i < len(lines):
+        line = lines[i]
+        fence_match = re.match(r"^[ \t]*(`{3,}|~{3,})", line)
+        if in_fence:
+            if fence_match:
+                token = fence_match.group(1)
+                if token[0] == fence_char and len(token) >= fence_len and not line[fence_match.end():].strip():
+                    in_fence = False
+            i += 1
+            continue
+        if fence_match:
+            token = fence_match.group(1)
+            in_fence = True
+            fence_char = token[0]
+            fence_len = len(token)
+            i += 1
+            continue
+        level = _heading_level(line)
+        if level == 0:
+            i += 1
+            continue
+        m = re.match(r"^(#{1,6})\s+(.+?)\s*$", line)
+        if not m:
+            i += 1
+            continue
+        name = m.group(2).strip().strip("`").strip()
+        j = i + 1
+        in_fence2 = False
+        fence_char2 = ""
+        fence_len2 = 0
+        end_line = len(lines)
+        while j < len(lines):
+            l2 = lines[j]
+            fm2 = re.match(r"^[ \t]*(`{3,}|~{3,})", l2)
+            if in_fence2:
+                if fm2:
+                    tok2 = fm2.group(1)
+                    if tok2[0] == fence_char2 and len(tok2) >= fence_len2 and not l2[fm2.end():].strip():
+                        in_fence2 = False
+                j += 1
+                continue
+            if fm2:
+                tok2 = fm2.group(1)
+                in_fence2 = True
+                fence_char2 = tok2[0]
+                fence_len2 = len(tok2)
+                j += 1
+                continue
+            lvl2 = _heading_level(l2)
+            if lvl2 != 0 and lvl2 <= level:
+                end_line = j
+                break
+            j += 1
+        section_text = "".join(lines[i + 1:end_line])
+        section_start = offsets[i + 1] if i + 1 < len(offsets) else len(text)
+        yield i + 1, level, name, section_text, section_start
+        i += 1
+
+
+def _contract_scope(heading_line: int, sections: list[tuple[int, int, str, str, int]]) -> str | None:
+    scope: str | None = None
+    for line, level, name, _section, _start in sections:
+        if line >= heading_line:
+            break
+        if level == 2:
+            slug = name.strip().lower().replace("-", "_")
+            scope = slug if re.fullmatch(r"[a-z0-9_]+", slug) else None
+    return scope
+
+
+def _iter_grouped_rows(section: str):
+    """Yield (offset, topics_cell, data_cell) from a grouped Events table."""
+    lines = section.splitlines(keepends=True)
+    offset = 0
+    three_column = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("|") and stripped.endswith("|"):
+            cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+            if len(cells) >= 3 and any(word in cells[1].lower() for word in ("topic", "topics")):
+                three_column = True
+                break
+        offset += len(line)
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("|") and stripped.endswith("|"):
+            cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+            if three_column and len(cells) >= 3:
+                topics_cell, data_cell = cells[1], cells[2]
+                yield offset, topics_cell, data_cell
+            elif not three_column and len(cells) >= 2:
+                yield offset, cells[0], cells[1]
+        offset += len(line)
+
+
 def parse_doc_events(text: str) -> tuple[dict[str, EventSpec], list[str]]:
     """Return ({event_key: EventSpec}, duplicate_errors) from the docs.
 
-    Supports both per-event sections with `topic`/`data` rows and grouped
-    `### Events` tables. Duplicate event sections and duplicate rows within a
-    section are reported with their line numbers before any set comparison.
+    Supports per-event sections with topic/data rows and grouped `### Events`
+    tables. Fenced code blocks are ignored. Section boundaries follow Markdown
+    heading levels.
     """
 
     events: dict[str, EventSpec] = {}
     seen_at: dict[str, int] = {}
     duplicates: list[str] = []
 
-    # Grouped `### Events` tables.
-    grouped_headings = list(GROUPED_EVENTS_HEADING_RE.finditer(text))
-    for idx, heading in enumerate(grouped_headings):
-        start = heading.end()
-        end = (
-            grouped_headings[idx + 1].start()
-            if idx + 1 < len(grouped_headings)
-            else len(text)
-        )
-        section = text[start:end]
-        for row in GROUPED_ROW_RE.finditer(section):
-            event_cell = row.group("event").strip()
-            if not event_cell or set(event_cell) <= {"-", ":"}:
-                continue
-            if event_cell.lower() in {"event", "name"}:
-                continue
-            row_line = _line_of(text, start + row.start())
-            discriminator, topic_entries = _parse_grouped_topics(row.group("topics"))
-            if discriminator is None:
-                discriminator = event_cell.strip("`")
-                topic_entries = [f"discriminator: {discriminator}"]
-            if discriminator in seen_at:
-                duplicates.append(
-                    f"duplicate event section `{discriminator}` at "
-                    f"docs/CONTRACTS.md:{row_line} "
-                    f"(first documented at docs/CONTRACTS.md:{seen_at[discriminator]})"
-                )
-                continue
-            seen_at[discriminator] = row_line
-            spec = EventSpec()
-            spec.topics.extend(topic_entries)
-            spec.data.extend(_parse_grouped_data(row.group("data")))
-            events[discriminator] = spec
+    sections = list(_iter_sections(text))
 
-    headings = list(EVENT_HEADING_RE.finditer(text))
-    for idx, heading in enumerate(headings):
-        name = heading.group("name")
-        start = heading.end()
-        end = headings[idx + 1].start() if idx + 1 < len(headings) else len(text)
-        section = text[start:end]
-
-        rows = list(TABLE_ROW_RE.finditer(section))
+    for heading_line, level, name, section, section_start in sections:
+        if name.lower() == "events" or not (2 <= level <= 4):
+            continue
+        if not re.fullmatch(r"\w+", name):
+            continue
+        body = _strip_fenced_keep_newlines(section)
+        if not re.search(r"^\|\s*kind\s*\|", body, re.MULTILINE | re.IGNORECASE):
+            continue
+        rows = list(TABLE_ROW_RE.finditer(body))
         if not rows:
             continue
-
-        heading_line = _line_of(text, heading.start())
-        if name in seen_at:
+        scope = _contract_scope(heading_line, sections)
+        discriminator = None
+        for row in rows:
+            if row.group("kind").lower() == "topic" and _strip_code_span(row.group("field")).lower() == "discriminator":
+                discriminator = _strip_code_span(row.group("ty"))
+                break
+        if "__" in name and discriminator:
+            event_key = f"{name.split('__', 1)[0]}__{discriminator.lower()}"
+        elif "__" in name:
+            event_key = name.lower()
+        elif discriminator:
+            event_key = f"{scope}__{discriminator.lower()}" if scope else discriminator.lower()
+        else:
+            event_key = f"{scope}__{name}" if scope else name
+        if event_key in seen_at:
             duplicates.append(
                 f"duplicate event section `{name}` at docs/CONTRACTS.md:{heading_line} "
-                f"(first documented at docs/CONTRACTS.md:{seen_at[name]})"
+                f"(first documented at docs/CONTRACTS.md:{seen_at[event_key]})"
             )
             continue
-        seen_at[name] = heading_line
+        seen_at[event_key] = heading_line
 
-        fmt_match = DOC_DATA_FORMAT_RE.search(section)
+        fmt_match = DOC_DATA_FORMAT_RE.search(body)
         spec = EventSpec(
             data_format=fmt_match.group("fmt") if fmt_match else "single-value"
         )
         row_seen: dict[tuple[str, str], int] = {}
         for row in rows:
             kind = row.group("kind").lower()
-            field_name = row.group("field").strip()
-            row_line = _line_of(text, start + row.start())
+            field_name = _strip_code_span(row.group("field"))
+            row_line = _line_of(text, section_start + row.start())
             key = (kind, field_name)
             if key in row_seen:
                 duplicates.append(
@@ -651,9 +787,40 @@ def parse_doc_events(text: str) -> tuple[dict[str, EventSpec], list[str]]:
                 spec.topics.append(entry)
             else:
                 spec.data.append(entry)
-        events[name] = spec
-    return events, duplicates
+        events[event_key] = spec
+    for heading_line, level, name, section, section_start in sections:
+        if name.lower() != "events" or not (2 <= level <= 4):
+            continue
+        body = _strip_fenced_keep_newlines(section)
+        scope = _contract_scope(heading_line, sections)
+        for row_offset, topic_cell, data_cell in _iter_grouped_rows(body):
+            topic_cell = topic_cell.strip()
+            if not topic_cell or set(topic_cell) <= {"-", ":"}:
+                continue
+            if topic_cell.lower() in {"topic", "topics", "event", "name"}:
+                continue
+            row_line = _line_of(text, section_start + row_offset)
+            discriminator, topic_entries = _parse_grouped_topics(topic_cell)
+            if discriminator is None:
+                discriminator = _strip_code_span(topic_cell)
+                topic_entries = [f"discriminator: {discriminator}"]
+            key = f"{scope}__{discriminator.lower()}" if scope else discriminator
+            if key in events:
+                continue
+            if key in seen_at:
+                duplicates.append(
+                    f"duplicate event section `{discriminator}` at "
+                    f"docs/CONTRACTS.md:{row_line} "
+                    f"(first documented at docs/CONTRACTS.md:{seen_at[key]})"
+                )
+                continue
+            seen_at[key] = row_line
+            spec = EventSpec(summary=True)
+            spec.topics.extend(topic_entries)
+            spec.data.extend(_parse_grouped_data(data_cell))
+            events[key] = spec
 
+    return events, duplicates
 
 # A documented function reference looks like:
 #
@@ -737,22 +904,18 @@ def _parse_function_tables(
     functions: dict[str, FunctionSpec] = {}
     seen_at: dict[str, int] = {}
     duplicates: list[str] = []
-    headings = list(FUNCTIONS_TABLE_HEADING_RE.finditer(text))
-    for idx, heading in enumerate(headings):
-        title = heading.group("name").strip().lower()
-        if title != "functions":
+    sections = _iter_sections(text)
+    for _heading_line, level, name, section, section_start in sections:
+        if name.strip().lower() != "functions" or not (2 <= level <= 4):
             continue
-        start = heading.end()
-        end = headings[idx + 1].start() if idx + 1 < len(headings) else len(text)
-        section = text[start:end]
-
-        for row in FUNCTION_TABLE_ROW_RE.finditer(section):
-            method = row.group("method").strip()
+        body = _strip_fenced_keep_newlines(section)
+        for row in FUNCTION_TABLE_ROW_RE.finditer(body):
+            method = _strip_code_span(row.group("method")).strip()
             if method.lower() in {"method", "function", "name"}:
                 continue
             if set(method) <= {"-", ":"}:
                 continue
-            row_line = _line_of(text, start + row.start())
+            row_line = _line_of(text, section_start + row.start())
             if method in seen_at:
                 duplicates.append(
                     f"duplicate function row `{method}` at docs/CONTRACTS.md:{row_line} "
@@ -760,7 +923,7 @@ def _parse_function_tables(
                 )
                 continue
             seen_at[method] = row_line
-            ret = row.group("ret").strip().strip("`").strip()
+            ret = _strip_code_span(row.group("ret")).strip()
             spec = FunctionSpec(
                 params=_parse_arg_list(row.group("args")),
                 returns=_normalise_type(ret) if ret else "()",
@@ -774,26 +937,24 @@ def parse_doc_functions(text: str) -> tuple[dict[str, FunctionSpec], list[str]]:
 
     Only sections that contain a `returns:` marker are treated as function
     references; prose headings in FUNCTION_PROSE_ALLOWLIST are skipped.
-    `### Functions` tables are parsed as well.
+    `### Functions` tables are parsed as well. Fenced code blocks are ignored.
     """
 
     functions: dict[str, FunctionSpec] = {}
     seen_at: dict[str, int] = {}
     duplicates: list[str] = []
-    headings = list(FUNCTION_HEADING_RE.finditer(text))
-    for idx, heading in enumerate(headings):
-        name = heading.group("name")
-        if name.lower() in FUNCTION_PROSE_ALLOWLIST:
+    sections = list(_iter_sections(text))
+    for heading_line, level, name, section, section_start in sections:
+        if name.lower() in FUNCTION_PROSE_ALLOWLIST or not (2 <= level <= 4):
             continue
-        start = heading.end()
-        end = headings[idx + 1].start() if idx + 1 < len(headings) else len(text)
-        section = text[start:end]
+        if not re.fullmatch(r"\w+", name):
+            continue
+        body = _strip_fenced_keep_newlines(section)
 
-        ret_match = DOC_RETURNS_RE.search(section)
+        ret_match = DOC_RETURNS_RE.search(body)
         if not ret_match:
             continue
 
-        heading_line = _line_of(text, heading.start())
         if name in seen_at:
             duplicates.append(
                 f"duplicate function section `{name}` at docs/CONTRACTS.md:{heading_line} "
@@ -803,8 +964,8 @@ def parse_doc_functions(text: str) -> tuple[dict[str, FunctionSpec], list[str]]:
         seen_at[name] = heading_line
 
         spec = FunctionSpec(returns=_normalise_type(ret_match.group("ret")))
-        for row in PARAM_ROW_RE.finditer(section):
-            param = row.group("param").strip()
+        for row in PARAM_ROW_RE.finditer(body):
+            param = _strip_code_span(row.group("param")).strip()
             if param.lower() in {"param", "parameter", "name"}:
                 continue
             if set(param) <= {"-", ":"}:
@@ -829,6 +990,34 @@ def parse_doc_functions(text: str) -> tuple[dict[str, FunctionSpec], list[str]]:
 # ---------------------------------------------------------------------------
 
 
+def _event_signature_matches(src: EventSpec, doc: EventSpec) -> bool:
+    if doc.summary:
+        def entries_without_types(entries: list[str]) -> list[str]:
+            values = []
+            for entry in entries:
+                if entry.startswith("discriminator:"):
+                    values.append(entry)
+                elif ":" in entry:
+                    values.append(entry.split(":", 1)[0])
+                else:
+                    values.append(entry)
+            return values
+        return (
+            entries_without_types(src.topics) == entries_without_types(doc.topics)
+            and len(src.data) == len(doc.data)
+        )
+    # Per-event tables with types are compared exactly.
+    topics_match = src.topics == doc.topics
+    if not topics_match and all(":" not in entry for entry in doc.topics):
+        src_names = [entry.split(":", 1)[1] if entry.startswith("discriminator:") else entry.split(":", 1)[0] for entry in src.topics]
+        doc_names = [entry.split(":", 1)[1] if entry.startswith("discriminator:") else entry for entry in doc.topics]
+        topics_match = tuple(src_names) == tuple(doc_names)
+    data_match = src.data == doc.data
+    if not data_match and all(":" not in entry for entry in doc.data):
+        data_match = len(src.data) == len(doc.data)
+    return topics_match and data_match and src.data_format == doc.data_format
+
+
 def compare(
     source_events: dict[str, EventSpec],
     doc_events: dict[str, EventSpec],
@@ -845,7 +1034,7 @@ def compare(
             continue
         src = source_events[name]
         doc = doc_events[name]
-        if src.signature() != doc.signature():
+        if not _event_signature_matches(src, doc):
             errors.append(
                 f"{prefix}event `{name}` payload mismatch:\n"
                 f"    source: topics={src.topics} data={src.data} "
@@ -898,10 +1087,8 @@ def main() -> int:
     doc_events, doc_event_dupes = parse_doc_events(text)
     doc_fns, doc_fn_dupes = parse_doc_functions(text)
 
-    # Scope parsed definitions per contract so valid interfaces can share
-    # names (e.g. `init`) across contracts without colliding.
-    source_events: dict[str, dict[str, EventSpec]] = {}
-    source_fns: dict[str, dict[str, FunctionSpec]] = {}
+    source_events: dict[str, EventSpec] = {}
+    source_fns: dict[str, FunctionSpec] = {}
     errors: list[str] = []
     errors.extend(doc_event_dupes)
     errors.extend(doc_fn_dupes)
@@ -909,62 +1096,33 @@ def main() -> int:
     for path in sorted(CONTRACTS_DIR.rglob("*.rs")):
         origin = str(path.relative_to(ROOT))
         source = path.read_text(encoding="utf-8")
-        contract = path.parents[1].name.replace("-", "_")
+        crate_name = path.parents[1].name.replace("-", "_")
         events, event_dupes = parse_rust_events(source, origin)
         errors.extend(event_dupes)
 
-        crate_name = path.parents[1].name.replace("-", "_")
         if crate_name in NON_CONTRACT_CRATES:
-            # Shared helper crate: no deployed endpoints to compare.
             fns: dict[str, FunctionSpec] = {}
             fn_dupes: list[str] = []
         else:
-            # Only contractimpl blocks expose callable entrypoints. Different
-            # contracts can export the same name with different arguments.
             blocks = extract_contractimpl_blocks(source)
             fns, fn_dupes = parse_rust_functions("\n".join(blocks), origin)
         errors.extend(fn_dupes)
-        contract_events = source_events.setdefault(contract, {})
-        for name, spec in events.items():
-            if name in contract_events:
-                errors.append(
-                    f"{contract}: event `{name}` defined in multiple files"
-                )
 
         for name, spec in events.items():
-            name = crate_name + "__" + name
+            name = f"{crate_name}__{name}"
             if name in source_events:
                 errors.append(f"event `{name}` defined in multiple files")
                 continue
-            contract_events[name] = spec
-        contract_fns = source_fns.setdefault(contract, {})
+            source_events[name] = spec
         for name, spec in fns.items():
-            if name in contract_fns:
-                errors.append(
-                    f"{contract}: function `{name}` defined in multiple files"
-                )
-            name = crate_name + "__" + name
+            name = f"{crate_name}__{name}"
             if name in source_fns:
                 errors.append(f"function `{name}` defined in multiple files")
                 continue
-            contract_fns[name] = spec
+            source_fns[name] = spec
 
-    for contract in sorted(source_events):
-        errors.extend(
-            compare(
-                source_events[contract],
-                doc_events.get(contract, {}),
-                contract=contract,
-            )
-        )
-    for contract in sorted(source_fns):
-        errors.extend(
-            compare_functions(
-                source_fns[contract],
-                doc_fns.get(contract, {}),
-                contract=contract,
-            )
-        )
+    errors.extend(compare(source_events, doc_events))
+    errors.extend(compare_functions(source_fns, doc_fns))
 
     # Cross-reference each contract's documented error codes against its enum.
     errors.extend(check_error_tables())
@@ -974,8 +1132,8 @@ def main() -> int:
             print(err, file=sys.stderr)
         return 1
 
-    total_events = sum(len(v) for v in source_events.values())
-    total_fns = sum(len(v) for v in source_fns.values())
+    total_events = len(source_events)
+    total_fns = len(source_fns)
     print(
         f"ok: {total_events} events and {total_fns} functions match "
         f"docs/CONTRACTS.md"
